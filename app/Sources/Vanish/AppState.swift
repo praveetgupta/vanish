@@ -16,8 +16,12 @@ final class AppState {
     var routePreview: [CLLocationCoordinate2D] = []
     var routeNotice: String?
     var errorMessage: String?
+    /// Why the engine is not answering — a plain sentence shown in the sidebar.
+    var engineProblem: String?
     var followFake = true
     var lastStoppedAt: Date?
+    /// Which sidebar tab is showing — in AppState so snapshot mode can pick one.
+    var sidebarTab = 0
 
     var fakeCoord: CLLocationCoordinate2D? {
         guard let s = status?.session else { return nil }
@@ -26,6 +30,27 @@ final class AppState {
 
     var isSpoofing: Bool { status?.session != nil }
     var isRouteRunning: Bool { status?.route?.running == true }
+
+    /// Line 1 of the status panel: the device name, or why there is none.
+    var statusHeadline: String {
+        if !engineOnline { return "Engine offline" }
+        if let device = status?.device { return device.name }
+        return "No iPhone detected"
+    }
+
+    /// Line 2: what the engine is doing right now.
+    var statusDetail: String? {
+        guard engineOnline else { return engineProblem }
+        if let session = status?.session {
+            let kind = session.kind.map { " (\($0))" } ?? ""
+            return String(format: "Spoofing%@ at %.5f, %.5f · layer %@",
+                          kind, session.lat, session.lon, session.layer ?? "-")
+        }
+        if let device = status?.device {
+            return "iOS \(device.ios) · \(device.connection) · idle"
+        }
+        return status?.mode == "mock" ? "Mock engine · idle" : nil
+    }
 
     var statusText: String {
         guard let status else { return engineOnline ? "Engine starting…" : "Engine offline" }
@@ -43,9 +68,41 @@ final class AppState {
 
     func boot() async {
         booting = true
-        await EngineLauncher.ensureRunning()
+        let result = await EngineLauncher.ensureRunning()
+        engineProblem = Self.describe(result)
         await refreshStatus()
         booting = false
+    }
+
+    static func describe(_ result: EngineLauncher.LaunchResult) -> String? {
+        switch result {
+        case .online:
+            return nil
+        case .engineNotFound:
+            return "The engine isn't bundled with this copy of Vanish. Build the app with scripts/make_app.sh."
+        case .pythonMissing:
+            return "The engine's Python environment is missing. Run scripts/make_app.sh again."
+        case .failedToStart(let detail):
+            return "The engine failed to start: \(detail)"
+        case .timedOut:
+            return "The engine started but isn't answering on port 8799. Something else may be using that port."
+        case .launchDisabled:
+            return "Engine launch is disabled for this run."
+        }
+    }
+
+    /// The status loop lives here, not in a view: closing the main window must
+    /// not stop the menu-bar panel from seeing fresh state.
+    private var pollingTask: Task<Void, Never>?
+
+    func startPolling() {
+        guard pollingTask == nil else { return }
+        pollingTask = Task { [weak self] in
+            while !Task.isCancelled {
+                try? await Task.sleep(nanoseconds: 1_200_000_000)
+                await self?.refreshStatus()
+            }
+        }
     }
 
     func refreshStatus() async {
@@ -115,11 +172,7 @@ final class AppState {
             errorMessage = "Teleport somewhere first — the joystick moves the spoofed position."
             return
         }
-        let dLat = dyMeters / 111_320.0
-        let dLon = dxMeters / (111_320.0 * max(cos(current.latitude * .pi / 180), 0.01))
-        let next = CLLocationCoordinate2D(latitude: current.latitude + dLat,
-                                          longitude: current.longitude + dLon)
-        await move(to: next)
+        await move(to: Geo.offset(from: current, dxMeters: dxMeters, dyMeters: dyMeters))
     }
 
     func move(to coordinate: CLLocationCoordinate2D) async {
@@ -144,7 +197,8 @@ final class AppState {
     func restartEngine() async {
         await EngineAPI.shutdown()
         try? await Task.sleep(nanoseconds: 1_500_000_000)
-        await EngineLauncher.ensureRunning()
+        let result = await EngineLauncher.ensureRunning()
+        engineProblem = Self.describe(result)
         await refreshStatus()
     }
 

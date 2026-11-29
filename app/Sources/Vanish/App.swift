@@ -10,8 +10,10 @@ struct VanishApp: App {
         .windowStyle(.automatic)
         .defaultSize(width: 1080, height: 680)
 
-        MenuBarExtra("Vanish", systemImage: "location.slash.fill") {
+        MenuBarExtra {
             MenuBarContent()
+        } label: {
+            Image(systemName: AppState.shared.isSpoofing ? "location.fill" : "location.slash")
         }
         .menuBarExtraStyle(.window)
     }
@@ -28,13 +30,13 @@ struct MenuBarContent: View {
                 Circle()
                     .fill(state.engineOnline ? Color.green : Color.red)
                     .frame(width: 8, height: 8)
-                Text(state.statusText)
+                Text(state.statusHeadline)
                     .font(.callout)
             }
             .padding(.horizontal, 4)
 
-            if let s = state.status?.session {
-                Text(String(format: "%.5f, %.5f", s.lat, s.lon))
+            if let detail = state.statusDetail {
+                Text(detail)
                     .font(.caption)
                     .foregroundStyle(.secondary)
                     .padding(.horizontal, 4)
@@ -84,7 +86,10 @@ struct MenuBarContent: View {
         }
         .padding(6)
         .frame(width: 240)
-        .task { await state.refreshStatus() }
+        .task {
+            await state.refreshStatus()
+            state.startPolling()
+        }
     }
 }
 

@@ -8,6 +8,11 @@ let package = Package(
         .executableTarget(
             name: "Vanish",
             path: "Sources/Vanish"
+        ),
+        .testTarget(
+            name: "VanishTests",
+            dependencies: ["Vanish"],
+            path: "Tests/VanishTests"
         )
     ]
 )

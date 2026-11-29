@@ -36,6 +36,19 @@ struct EngineStatus: Codable {
     var route: RouteProgress?
     var remote: RemoteInfo?
     var hint: String?
+
+    init(from decoder: Decoder) throws {
+        let container = try decoder.container(keyedBy: CodingKeys.self)
+        engine = try container.decode(String.self, forKey: .engine)
+        mode = try container.decode(String.self, forKey: .mode)
+        // An empty or partial device object (older engine, device unplugged)
+        // must not sink the whole decode — treat it as "no device".
+        device = try? container.decodeIfPresent(DeviceInfo.self, forKey: .device)
+        session = try? container.decodeIfPresent(SessionInfo.self, forKey: .session)
+        route = try? container.decodeIfPresent(RouteProgress.self, forKey: .route)
+        remote = try? container.decodeIfPresent(RemoteInfo.self, forKey: .remote)
+        hint = try? container.decodeIfPresent(String.self, forKey: .hint)
+    }
 }
 
 struct RoutePoint: Codable {
@@ -156,18 +169,35 @@ enum EngineLauncher {
         }
     }
 
+    /// What `ensureRunning()` ended with — each case maps to a user-facing
+    /// sentence in AppState.engineProblem.
+    enum LaunchResult {
+        case online
+        case engineNotFound
+        case pythonMissing
+        case failedToStart(String)
+        case timedOut
+        case launchDisabled
+    }
+
     static func isOnline() async -> Bool {
         (try? await EngineAPI.status()) != nil
     }
 
     @discardableResult
-    static func ensureRunning() async -> Bool {
-        if await isOnline() { return true }
+    static func ensureRunning() async -> LaunchResult {
+        if await isOnline() { return .online }
 
-        guard let engineDir else { return false }
+        // Escape hatch for tests and snapshot runs: never spawn a daemon —
+        // it could bind to the real paired iPhone.
+        if ProcessInfo.processInfo.environment["VANISH_NO_ENGINE_LAUNCH"] == "1" {
+            return .launchDisabled
+        }
+
+        guard let engineDir else { return .engineNotFound }
         let python = engineDir + "/venv/bin/python"
         let script = engineDir + "/daemon.py"
-        guard FileManager.default.fileExists(atPath: python) else { return false }
+        guard FileManager.default.fileExists(atPath: python) else { return .pythonMissing }
 
         let process = Process()
         process.executableURL = URL(fileURLWithPath: python)
@@ -177,14 +207,14 @@ enum EngineLauncher {
         do {
             try process.run()
         } catch {
-            return false
+            return .failedToStart(error.localizedDescription)
         }
 
         for _ in 0..<24 {
             try? await Task.sleep(nanoseconds: 500_000_000)
-            if await isOnline() { return true }
+            if await isOnline() { return .online }
         }
-        return false
+        return .timedOut
     }
 }
 
