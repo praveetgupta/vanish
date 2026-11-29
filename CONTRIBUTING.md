@@ -32,7 +32,10 @@ cd app && swift build && VANISH_ENGINE_DIR=../engine ./.build/debug/Vanish
 ## Before opening a pull request
 
 - `swift build` produces no warnings. The app is warning-clean today; please keep it that way.
-- `python -m compileall engine` passes, and the daemon still starts in `--mock`.
+- `swift test` passes (`app/Tests/VanishTests`).
+- `python -m compileall engine` passes, `python -m unittest discover -s engine/tests` passes,
+  and the daemon still starts in `--mock`. Never run the engine without `--mock` while a real
+  iPhone is paired — use `VANISH_NO_ENGINE_LAUNCH=1` when launching a development build.
 - Exercise what you changed against mock mode at minimum, and say in the PR whether you were
   able to test on a real device — and on which iOS version, because the four injection
   pathways behave very differently across them.

@@ -114,7 +114,7 @@ The app is signed ad-hoc (`codesign -s -`) because you built it yourself on your
 
 Open Vanish. It starts the engine on first use and finds the phone by itself; the status bar at the bottom left shows the device name and iOS version.
 
-**Teleport** — search for a place or click anywhere on the map to drop a pin, then hit *Teleport to Pin*. The green puck is where your phone now thinks it is. Give a pin a name and press ★ to keep it.
+**Teleport** — search for a place or click anywhere on the map to drop a pin, then hit *Teleport Here* (in the sidebar or on the pill at the bottom of the map). Paste coordinates (`48.8584, 2.2945`) into the search field and the pin drops directly. The green puck is where your phone now thinks it is. Give a pin a name and press ★ to keep it.
 
 **Route** — pick a destination and a travel mode, and Vanish asks Apple Maps for a real route, then walks it as a timed series of waypoints at a plausible speed (1.4 m/s walking, 4.7 cycling, 11.5 driving) with per-tick speed variation and a few metres of GPS jitter, so the trace does not look like a machine playing back a straight line. Progress shows waypoint by waypoint and the route is drawn on the map.
 
@@ -122,7 +122,7 @@ Open Vanish. It starts the engine on first use and finds the phone by itself; th
 
 **Menu bar** — the ⌖ icon gives you status, your first six favorites as one-click teleports, and a stop button, without opening the window. *Quit & Stop Spoofing* makes sure the phone is handed back its real GPS on the way out.
 
-**Stopping** — the toolbar stop button, the menu bar, or `cli.py stop`. Vanish clears the simulation and tears down the tunnel, which is the "unplug the cable" equivalent that guarantees iOS falls back to the real GPS. Open Apple Maps on the phone for an instant fix; Find My can lag a few minutes when the phone is sitting still.
+**Stopping** — the red *Stop — Restore Real Location* button, the menu bar, or `cli.py stop`. Vanish clears the simulation and tears down the tunnel, which is the "unplug the cable" equivalent that guarantees iOS falls back to the real GPS. Open Apple Maps on the phone for an instant fix; Find My can lag a few minutes when the phone is sitting still.
 
 The engine also runs a **startup rescue**: if a previous run was force-killed with a location still simulated, the next start clears it before doing anything else, so the phone never gets stuck somewhere.
 
@@ -137,6 +137,12 @@ http://192.168.1.42:8799 · PIN 418093
 Open that on the phone and you get the remote page in the screenshot above — status, place search, your favorites, a nudge pad and a big stop button. It is a plain web page, so nothing gets installed.
 
 Requests from outside `127.0.0.1` must carry the PIN, which is regenerated every time the engine starts. Leave the toggle off and the engine binds to localhost only, where nothing on your network can reach it at all.
+
+## Security
+
+The engine API answers on `127.0.0.1` only by default, and refuses requests that could come from a hostile web page: an `Origin` header that does not match the `Host` gets a 403, a `Host` that is not an IP literal, `localhost` or a `*.local` name gets a 403 (DNS rebinding), and no response carries `Access-Control-Allow-Origin`, so no browser page is ever granted cross-site access to your spoofed location.
+
+In LAN mode, remote clients need the PIN — five wrong guesses inside a minute locks the API out for a minute, even for the right PIN.
 
 ## Command line
 
@@ -235,16 +241,20 @@ The phone probably went to sleep or dropped off USB. The engine surfaces the err
 app/                    Swift package — the Mac app
   Sources/Vanish/
     App.swift           App entry point and menu-bar extra
-    AppState.swift      Observable state, actions, favorites
+    AppState.swift      Observable state, actions, favorites, status polling
     Engine.swift        HTTP client, engine launcher, models
+    Geo.swift           CoordinateParser + Geo.offset (pure, tested)
     MapView.swift       MapKit view — pin, spoofed puck, route overlay
     RoutePlanner.swift  Apple Maps directions → timed waypoints
+    SnapshotMode.swift  --snapshot renderer for headless screenshots
     Views.swift         Teleport, Route, Joystick, Favorites, status
+  Tests/VanishTests/    XCTest: parsers, geo maths, status decoding
 engine/
   daemon.py             Local HTTP engine + phone remote page
   injector.py           The four device pathways, over pymobiledevice3
   cli.py                Command-line client
   requirements.txt      pymobiledevice3
+  tests/                unittest suite for the HTTP layer and auth
 scripts/
   make_app.sh           venv + swift build + icon + bundle + sign + install
   make_icon.swift       renders the app icon at build time

@@ -30,6 +30,10 @@ jobs:
         working-directory: app
         run: swift build -c release
 
+      - name: Unit tests
+        working-directory: app
+        run: swift test
+
       - name: Render the app icon
         run: |
           swift scripts/make_icon.swift /tmp/AppIcon1024.png
@@ -117,6 +121,9 @@ jobs:
           "
 
           curl -sf -X POST -d '{}' http://127.0.0.1:8799/api/shutdown
+
+      - name: Unit tests
+        run: python -m unittest discover -s engine/tests -v
 
       - name: Nudge arrows point where they move
         run: |
