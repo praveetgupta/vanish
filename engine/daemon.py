@@ -20,10 +20,13 @@ generated and required for non-local clients; shown in /api/status and the app).
 """
 
 import argparse
+import ipaddress
 import json
 import logging
+import math
 import secrets
 import socket
+import socketserver
 import threading
 import time
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
@@ -95,8 +98,9 @@ class Engine:
         self.cur = None              # {"lat":…, "lon":…}
         self.kind = None             # teleport | route | joystick
         self.route = None            # RoutePlayer
-        self.error = None            # last user-facing error (Hint)
+        self.error = None            # (message, raised_at) — kept visible for 10 s
         self.remote = None           # {"url":…, "pin":…} in --lan mode
+        self.clock = time.monotonic  # replaceable in tests
         self._scan_devices()
 
     # -- device management ------------------------------------------------
@@ -180,8 +184,9 @@ class Engine:
             if self.cur is None:
                 from injector import Hint
                 raise Hint("No active spoof session — teleport somewhere first.")
-            if self.kind != "route":
-                self.kind = "joystick" if self.kind == "joystick" else "teleport"
+            # A live route owns the position feed; anything else is a joystick nudge.
+            if not (self.route and self.route.is_alive()):
+                self.kind = "joystick"
             self._apply_location(lat, lon)
 
     def start_route(self, points, loop):
@@ -194,7 +199,7 @@ class Engine:
 
     def _on_route_error(self, msg):
         with self.lock:
-            self.error = msg
+            self.error = (msg, self.clock())
             self.kind = "teleport"
 
     def _stop_route_locked(self):
@@ -284,11 +289,17 @@ class Engine:
             if self.route and (self.route.is_alive() or self.route.index):
                 route = {"running": self.route.is_alive(),
                          "index": self.route.index, "total": self.route.total}
-            device = {k: v for k, v in (self.device or {}).items() if not k.startswith("_")}
+            device = ({k: v for k, v in self.device.items() if not k.startswith("_")}
+                      if self.device else None)
             hint = None
             if self.error:
-                hint = self.error
-                self.error = None
+                msg, raised_at = self.error
+                # Keep the error visible for a few seconds so every client
+                # (Mac app AND phone remote) sees it, not just the first poller.
+                if self.clock() - raised_at <= 10:
+                    hint = msg
+                else:
+                    self.error = None
             elif not self.mock and self.device is None:
                 hint = ("No iPhone detected — connect via USB (or the same Wi-Fi with "
                         "'Show this iPhone when on Wi-Fi' enabled), then press Refresh.")
@@ -384,6 +395,11 @@ let asking = false;
 
 async function api(path, opts = {}) {
   const r = await fetch(path, {...opts, headers: {"Content-Type": "application/json", "X-Vanish-Pin": PIN}});
+  if (r.status === 429) {
+    const e = await r.json().catch(() => ({}));
+    say(e.error || "Too many wrong PINs — wait a minute and try again");
+    throw new Error(e.error || "rate limited");
+  }
   if (r.status === 403) {
     if (!asking) {
       asking = true;
@@ -468,11 +484,87 @@ loadFavs(); poll(); setInterval(poll, 2500);
 </body></html>"""
 
 
+class PinGuard:
+    """Locks out PIN guessing: MAX_FAILURES inside WINDOW seconds triggers a
+    LOCKOUT-second refusal of every remote request — even a correct PIN."""
+    MAX_FAILURES = 5
+    WINDOW = 60.0
+    LOCKOUT = 60.0
+
+    def __init__(self, clock=time.monotonic):
+        self._clock = clock
+        self._failures = []
+        self._locked_until = 0.0
+
+    def locked(self) -> bool:
+        return self._clock() < self._locked_until
+
+    def record_failure(self) -> None:
+        now = self._clock()
+        self._failures = [t for t in self._failures if now - t < self.WINDOW]
+        self._failures.append(now)
+        if len(self._failures) >= self.MAX_FAILURES:
+            self._locked_until = now + self.LOCKOUT
+            self._failures = []
+
+
+def authorize(*, lan_mode, client_ip, supplied_pin, pin, guard) -> int:
+    """HTTP code for one /api/* request: 200 allow, 403 wrong/missing PIN,
+    429 locked out. Loopback clients never need a PIN, and a missing PIN is
+    never counted as a failure — only an actual wrong guess is."""
+    if not lan_mode:
+        return 200
+    if client_ip in ("127.0.0.1", "::1", "::ffff:127.0.0.1"):
+        return 200
+    if guard.locked():
+        return 429
+    if supplied_pin is not None and secrets.compare_digest(supplied_pin, pin):
+        return 200
+    if supplied_pin:
+        guard.record_failure()
+    return 403
+
+
+def _host_is_local(hostname: str) -> bool:
+    """DNS-rebinding rule: only literal IPs, localhost and *.local names are
+    allowed as a Host — a browser can't aim one of those at an evil domain."""
+    if hostname == "localhost":
+        return True
+    if hostname.endswith(".local"):
+        return True
+    try:
+        ipaddress.ip_address(hostname)
+        return True
+    except ValueError:
+        return False
+
+
+def _split_host(host: str):
+    """Split a Host header into (hostname, port), tolerating bracketed IPv6."""
+    if host.startswith("["):
+        end = host.find("]")
+        if end != -1:
+            return host[1:end], host[end + 2:] if len(host) > end + 1 else ""
+    if ":" in host:
+        return host.rsplit(":", 1)
+    return host, ""
+
+
 class Server(ThreadingHTTPServer):
     def __init__(self, address, handler, lan_mode: bool, pin: str):
         super().__init__(address, handler)
         self.lan_mode = lan_mode
         self.pin = pin
+        self.pin_guard = PinGuard()
+
+    def server_bind(self):
+        # HTTPServer.server_bind resolves the bind host with socket.getfqdn()
+        # purely to fill server_name. On a machine with broken reverse DNS that
+        # call can block for minutes — the engine only ever binds literal IPs
+        # or localhost, so skip the lookup entirely.
+        socketserver.TCPServer.server_bind(self)
+        self.server_name = self.server_address[0]
+        self.server_port = self.server_address[1]
 
 
 class Handler(BaseHTTPRequestHandler):
@@ -483,31 +575,68 @@ class Handler(BaseHTTPRequestHandler):
         self.send_response(code)
         self.send_header("Content-Type", "application/json")
         self.send_header("Content-Length", str(len(body)))
-        self.send_header("Access-Control-Allow-Origin", "*")
-        self.send_header("Access-Control-Allow-Headers", "Content-Type, X-Vanish-Pin")
-        self.send_header("Access-Control-Allow-Methods", "GET, POST, OPTIONS")
         self.end_headers()
         self.wfile.write(body)
 
-    def _authorized(self) -> bool:
-        if not self.server.lan_mode:  # type: ignore[attr-defined]
+    def _pin_supplied(self):
+        pin = self.headers.get("X-Vanish-Pin")
+        if pin:
+            return pin
+        return (parse_qs(urlparse(self.path).query).get("pin") or [None])[0]
+
+    def _check_auth(self) -> int:
+        return authorize(
+            lan_mode=self.server.lan_mode,  # type: ignore[attr-defined]
+            client_ip=self.client_address[0],
+            supplied_pin=self._pin_supplied(),
+            pin=self.server.pin,  # type: ignore[attr-defined]
+            guard=self.server.pin_guard)  # type: ignore[attr-defined]
+
+    def _browser_refused(self) -> bool:
+        """Refuse requests that could come from a hostile web page: a foreign
+        Origin (cross-site fetch) or a non-local Host (DNS rebinding). The
+        remote page itself is same-origin, and the Mac app / CLI set neither
+        header, so nothing legitimate is blocked."""
+        if not urlparse(self.path).path.startswith("/api/"):
+            return False
+        host = self.headers.get("Host")
+        if host is not None and not _host_is_local(_split_host(host)[0]):
+            self._send(403, {"error": "cross-origin request refused"})
             return True
-        ip = self.client_address[0]
-        if ip in ("127.0.0.1", "::1", "::ffff:127.0.0.1"):
+        origin = self.headers.get("Origin")
+        if origin is not None and host is not None \
+                and urlparse(origin).netloc != host:
+            self._send(403, {"error": "cross-origin request refused"})
             return True
-        if self.headers.get("X-Vanish-Pin") == self.server.pin:  # type: ignore[attr-defined]
-            return True
-        qs = parse_qs(urlparse(self.path).query)
-        return qs.get("pin", [None])[0] == self.server.pin  # type: ignore[attr-defined]
+        return False
+
+    def _read_json(self):
+        """Return (payload, error): payload is a dict, or error is an HTTP
+        status code. Anything else — over the size cap, unparseable, or a
+        JSON value that is not an object — is a clean 4xx, not a traceback."""
+        length = int(self.headers.get("Content-Length") or 0)
+        if length > 8 * 1024 * 1024:
+            return None, 413
+        try:
+            payload = json.loads(self.rfile.read(length) or b"{}")
+        except (ValueError, json.JSONDecodeError):
+            return None, 400
+        if not isinstance(payload, dict):
+            return None, 400
+        return payload, None
 
     def log_message(self, fmt, *args):  # quiet
         log.debug("%s " + fmt, self.address_string(), *args)
 
     def do_OPTIONS(self):
-        self._send(200, {})
+        # No CORS headers: browsers get no permission to call this API at all.
+        self.send_response(204)
+        self.end_headers()
 
     def do_GET(self):
         try:
+            if self._browser_refused():
+                return
             path = urlparse(self.path).path
             if path == "/":
                 body = WEB_PAGE.encode()
@@ -520,7 +649,11 @@ class Handler(BaseHTTPRequestHandler):
             if path == "/api/health":
                 self._send(200, {"ok": True})
                 return
-            if not self._authorized():
+            auth = self._check_auth()
+            if auth == 429:
+                self._send(429, {"error": "Too many wrong PINs — wait a minute and try again"})
+                return
+            if auth != 200:
                 self._send(403, {"error": "PIN required (see the Vanish app on the Mac)"})
                 return
             if path == "/api/status":
@@ -543,41 +676,97 @@ class Handler(BaseHTTPRequestHandler):
 
     def do_POST(self):
         try:
-            if not self._authorized():
+            if self._browser_refused():
+                return
+            auth = self._check_auth()
+            if auth == 429:
+                self._send(429, {"error": "Too many wrong PINs — wait a minute and try again"})
+                return
+            if auth != 200:
                 self._send(403, {"error": "PIN required (see the Vanish app on the Mac)"})
                 return
-            length = int(self.headers.get("Content-Length") or 0)
-            payload = json.loads(self.rfile.read(length) or b"{}")
-            if self.path == "/api/spoof":
-                self.engine.spoof(float(payload["lat"]), float(payload["lon"]))
+            payload, error = self._read_json()
+            if error:
+                self._send(error, {"error": "invalid JSON" if error == 400 else "body too large"})
+                return
+            # Route on the path alone — a "?pin=…" suffix authenticates instead
+            # of producing a mystery 404.
+            path = urlparse(self.path).path
+            if path == "/api/spoof":
+                lat, lon = _latlon(payload)
+                self.engine.spoof(lat, lon)
                 self._send(200, {"ok": True})
-            elif self.path == "/api/move":
-                self.engine.move(float(payload["lat"]), float(payload["lon"]))
+            elif path == "/api/move":
+                lat, lon = _latlon(payload)
+                self.engine.move(lat, lon)
                 self._send(200, {"ok": True})
-            elif self.path == "/api/route":
-                pts = payload.get("points") or []
-                if not pts:
-                    self._send(400, {"error": "points required"})
-                    return
+            elif path == "/api/route":
+                pts = _route_points(payload)
                 self.engine.start_route(pts, bool(payload.get("loop", False)))
                 self._send(200, {"ok": True})
-            elif self.path == "/api/stop":
+            elif path == "/api/stop":
                 self.engine.stop()
                 self._send(200, {"ok": True})
-            elif self.path == "/api/refresh":
+            elif path == "/api/refresh":
                 self.engine.refresh()
                 self._send(200, self.engine.status())
-            elif self.path == "/api/shutdown":
+            elif path == "/api/shutdown":
                 self.engine.stop()
                 self._send(200, {"ok": True})
                 import os
                 threading.Timer(0.3, os._exit, args=(0,)).start()
             else:
                 self._send(404, {"error": "not found"})
+        except ValueError as e:
+            # Input validation failures land here with a plain message.
+            self._send(400, {"error": str(e)})
         except Exception as e:  # noqa: BLE001
             # Hints carry user-facing messages; everything else is a bug but we
             # still surface it rather than hanging the UI.
             self._send(400, {"error": str(e)})
+
+
+def _latlon(payload: dict):
+    """Validate a {lat, lon} payload — real, finite, in-range numbers only.
+    (json.loads accepts "NaN"/"Infinity" literals, so the range check alone
+    would not be enough.)"""
+    try:
+        lat, lon = payload["lat"], payload["lon"]
+    except KeyError as e:
+        raise ValueError(f"missing field: {e.args[0]}")
+    if (isinstance(lat, bool) or isinstance(lon, bool)
+            or not isinstance(lat, (int, float)) or not isinstance(lon, (int, float))):
+        raise ValueError("lat and lon must be numbers")
+    lat, lon = float(lat), float(lon)
+    if not math.isfinite(lat) or not math.isfinite(lon):
+        raise ValueError("lat and lon must be finite")
+    if not -90 <= lat <= 90:
+        raise ValueError("lat must be between -90 and 90")
+    if not -180 <= lon <= 180:
+        raise ValueError("lon must be between -180 and 180")
+    return lat, lon
+
+
+def _route_points(payload: dict):
+    points = payload.get("points")
+    if not isinstance(points, list) or not points:
+        raise ValueError("points must be a non-empty list")
+    if len(points) > 50_000:
+        raise ValueError("points is limited to 50000 entries")
+    checked = []
+    for i, point in enumerate(points):
+        if not isinstance(point, dict):
+            raise ValueError(f"points[{i}] must be an object")
+        try:
+            lat, lon = _latlon(point)
+        except ValueError as e:
+            raise ValueError(f"points[{i}]: {e}")
+        delay = point.get("delay_ms", 1000)
+        if (isinstance(delay, bool) or not isinstance(delay, (int, float))
+                or not math.isfinite(delay) or delay < 0):
+            raise ValueError(f"points[{i}].delay_ms must be a non-negative number")
+        checked.append({"lat": lat, "lon": lon, "delay_ms": delay})
+    return checked
 
 
 def main():
