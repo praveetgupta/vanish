@@ -49,7 +49,7 @@ Teleport anywhere, walk or drive a **real road route** at a believable speed, nu
 
 iOS has no user-facing way to set your location. Xcode does — *Debug → Simulate Location* — but that only works while your own app is being debugged, it teleports (no movement), and it means keeping Xcode open.
 
-Underneath, Xcode is talking to a developer service on the phone that will accept a coordinate from any paired Mac. Vanish talks to that same service directly, and wraps it in the interface the feature always deserved: a map you click, routes that actually move, and a stop button that gives you your real GPS back.
+Underneath, Xcode is talking to a developer service on the phone that will accept a coordinate from any paired Mac. Vanish talks to that same service directly and puts it behind a map, routes that actually move, and a stop button that gives you your real GPS back.
 
 Everything runs on your machine. No account, no server, no telemetry, nothing leaves the Mac except map tiles and place searches from Apple Maps and OpenStreetMap.
 
@@ -181,7 +181,7 @@ Plain JSON over `127.0.0.1:8799`. This is the whole surface — the Mac app has 
 | `POST` | `/api/refresh` | `{}` | Rescan for devices |
 | `POST` | `/api/shutdown` | `{}` | Stop spoofing and exit cleanly |
 
-So a shell one-liner is a perfectly good client:
+The API is also easy to drive from a shell:
 
 ```bash
 curl -s -X POST -d '{"lat":48.8584,"lon":2.2945}' http://127.0.0.1:8799/api/spoof
@@ -217,7 +217,7 @@ open Vanish.app
 ## Troubleshooting
 
 **"No iPhone detected"**
-Cable actually plugged in, phone unlocked, Trust accepted? Then press ↻ in the status bar, or run `engine/cli.py devices`. A phone that has only ever been on Wi-Fi shows up too, but a cable is far more reliable for the first pairing.
+Check that the cable is plugged in, the phone is unlocked, and Trust was accepted. Then press ↻ in the status bar, or run `engine/cli.py devices`. A phone that has only ever been on Wi-Fi shows up too, but a cable is far more reliable for the first pairing.
 
 **"Could not open a location-simulation session"**
 Read the detail in the message — it lists what each layer tried. In order of likelihood: Developer Mode is off, the phone is locked, or you are on iOS 17+ and need pathway 4:
@@ -227,7 +227,7 @@ sudo engine/venv/bin/pymobiledevice3 remote tunneld
 ```
 
 **The location does not change on the phone**
-Some apps cache aggressively. Apple Maps is the honest test — it picks up a simulated fix within a second or two. Find My updates on its own schedule and is a bad way to check.
+Some apps cache aggressively. Apple Maps is the quickest reliable check — it picks up a simulated fix within a second or two. Find My updates on its own schedule and is a bad way to check.
 
 **The fake location is stuck after a crash**
 Start the engine again and press stop; the startup rescue clears leftovers by itself. If it is truly wedged, rebooting the phone always clears it, because simulated location never survives a restart.
@@ -276,14 +276,11 @@ Nothing is left on the iPhone — Vanish never installs anything there. Any simu
 
 ## Responsible use
 
-Vanish drives Apple's own developer location-simulation service on a device you have physically unlocked and paired. It does not jailbreak the phone, patch binaries, bypass code signing, or touch other people's devices.
+Vanish uses Apple's developer location-simulation service on a device you have physically unlocked and paired. It does not jailbreak the phone, patch binaries, bypass code signing, or touch other people's devices.
 
-What you point it at is on you:
+Use it only on devices you own or are authorized to test. Location spoofing violates the terms of many apps — games in particular — and can be illegal when used to deceive people or services. Apple does not allow this category of app on the App Store, which is why Vanish is distributed as source you build yourself.
 
-- **Games.** Pokémon GO and everything like it treat location spoofing as cheating. Accounts get banned. That is between you and them.
-- **Fraud is illegal.** Faking your location to defeat geographic restrictions, alibi yourself, or deceive a service you are transacting with is not a grey area.
-- **The App Store forbids this class of app**, which is why Vanish is source you build yourself rather than something you download.
-- Reasonable uses do exist: testing your own location-aware app against real geography, keeping a precise home address out of apps that demand location for no good reason, and checking what a service does when you appear to be somewhere else.
+Reasonable uses include testing your own location-aware app against real geography, keeping a precise home address out of apps that do not need it, and checking how a service behaves when you appear to be somewhere else.
 
 ## Contributing
 
@@ -293,4 +290,4 @@ Issues and pull requests welcome — see [CONTRIBUTING.md](CONTRIBUTING.md).
 
 [MIT](LICENSE) © 2026 Praveet Gupta
 
-Built on [pymobiledevice3](https://github.com/doronz88/pymobiledevice3), which does the hard part of speaking Apple's device protocols.
+Built on [pymobiledevice3](https://github.com/doronz88/pymobiledevice3), which implements the underlying Apple device protocols.
